@@ -49,6 +49,15 @@ export function Config(raw = {}) {
   }
 }
 
+// Cordis resolveConfig() validates plugin Config via Standard Schema v1 (`~standard`).
+Config['~standard'] = {
+  version: 1,
+  vendor: 'dsh-model-adapter',
+  validate(value) {
+    return { value: Config(value) }
+  },
+}
+
 const ROUTE_PREFIX = '/api/model-adapter'
 const RECOVERABLE_CODES = new Set([
   'INVALID_REQUEST',

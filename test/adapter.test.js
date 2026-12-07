@@ -12,6 +12,7 @@ import {
   apply,
   applyRemediationToProfile,
   compileCustomRules,
+  Config,
   createOpenAiSseNormalizer,
   endpointFingerprint,
   filterCompatForProtocol,
@@ -632,4 +633,12 @@ test('413 Payload Too Large is never misattributed, cooldown expires cleanly, an
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('Config exports valid Standard Schema ~standard for Cordis resolveConfig()', () => {
+  assert.equal(Config['~standard'].version, 1)
+  const res = Config['~standard'].validate({ enabled: true, proxyPort: 19000 })
+  assert.equal(res.value.enabled, true)
+  assert.equal(res.value.proxyPort, 19000)
+  assert.equal(res.value.persistDowngradeAfterHits, 2)
 })

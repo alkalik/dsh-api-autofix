@@ -2,7 +2,7 @@
   "name": "dsh-model-adapter",
   "version": "0.1.0",
   "type": "module",
-  "description": "Adaptive LLM parameter prober, runtime self-healing middleware, and local compatibility proxy for DeepSeek Harness and OpenAI/Anthropic/Gemini gateways.",
+  "description": "面向中转站/聚合网关的 L1–L4 模型能力探测、运行时 400/422 无感降级自愈引擎，并内置兼容 Cursor / Claude Code / Cline 的本地适配代理。",
   "main": "./index.js",
   "bin": {
     "dsh-model-adapter-proxy": "./bin/proxy.js"
@@ -13,6 +13,7 @@
     "./core": "./src/core/index.js",
     "./proxy": "./src/proxy/server.js",
     "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
@@ -20,7 +21,9 @@
     "client.js",
     "icon.svg",
     "cordis.patch.yml",
+    "locale",
     "README.md",
+    "README.en.md",
     "bin",
     "src"
   ],

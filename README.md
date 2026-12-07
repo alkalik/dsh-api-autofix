@@ -1,70 +1,82 @@
 # dsh-model-adapter
 
-Adaptive LLM Parameter Prober, Runtime Self-Healing Middleware, and Local Compatibility Proxy for **DeepSeek Harness (DSH)**, Cursor, Claude Code, Cline, and any OneAPI / NewAPI / LiteLLM / custom model gateway.
+[English](./README.en.md)
 
-## Why?
+面向 **DeepSeek Harness (DSH)** 以及各类 **OneAPI / NewAPI / LiteLLM / 自定义中转站** 的 **模型能力分级探测 + 运行时无感自愈 + 本地适配代理**。
 
-Third-party LLM gateways and multi-channel relays frequently alter OpenAI / Anthropic / Gemini protocol behavior:
-- Rejecting `store`, `developer` role, `max_completion_tokens`, `stream_options`, `parallel_tool_calls`, or `strict: true` JSON schemas with `400/422` (or **HTTP 200 disguised JSON errors**).
-- **Silent failures**: returning HTTP `200` while dropping streaming `usage`, ignoring `tool_choice`, or eating all `max_tokens` during reasoning.
-- **Channel drift**: a single model alias polling across heterogeneous upstreams changes behavior mid-session.
+## 为什么需要它？
 
-`dsh-model-adapter` solves this with **L1–L4 capability probing + runtime error-driven self-healing + optional local adaptive proxy**.
+接入第三方中转站或层层嵌套的聚合网关时，官方 API 文档几乎失效，Agent 跑着跑着极易遇到三类问题：
 
-## Architecture
+- **显式 400/422 报错（甚至 HTTP 200 伪装报错）**：拒绝 `store`、`developer` 角色、`max_completion_tokens`、`stream_options`、`parallel_tool_calls` 或 `strict: true` JSON Schema，导致多轮 Agent 对话直接中断。
+- **静默失效（Silent Failure）**：网关返回 `HTTP 200`，但流式里吞掉 `usage`、忽略 `tool_choice`、省略 `finish_reason`，或思考模型把 `max_tokens` 全部耗在推理阶段导致正文为空。
+- **多渠道轮询漂移**：同一个模型名背后混用了官方直连 / Vertex / Bedrock / 逆向渠道，刚探测通过的参数几分钟后又报错。
+
+`dsh-model-adapter` 通过 **「L1–L4 分级主动探测 + 错误驱动运行时自愈 + 本地轻量适配代理」** 一次性解决上述痛点。
+
+## 架构概览
 
 ```mermaid
 flowchart LR
-  subgraph DSH["DeepSeek Harness Native Mode"]
-    A["Agent Loop"] -->|"agent/request"| B["MaxTokens Clamp"]
-    B -->|"llm.prepareCall"| C["llm-pi-ai Adapter"]
-    C -->|"llm/stream"| D["Silent-Drift Observer"]
-    D -->|"400/422 Error"| E["agent/request-error Self-Heal"]
-    E -->|"1st hit: Cooldown TTL<br/>N hits: Persist"| F["Serialized Store +<br/>ctx.settings.mutate"]
-    F -.->|"Live Hot-Patch & Retry"| A
+  subgraph DSH["DeepSeek Harness 原生插件模式"]
+    A["Agent Loop"] -->|"agent/request"| B["maxTokens 上限钳制"]
+    B -->|"llm.prepareCall"| C["llm-pi-ai 适配器"]
+    C -->|"llm/stream"| D["静默漂移观测"]
+    D -->|"400/422 参数报错"| E["agent/request-error 自愈"]
+    E -->|"首次命中: 临时冷却 TTL<br/>连续命中: 固化降级"| F["串行持久化存储 +<br/>ctx.settings.mutate 热更新"]
+    F -.->|"自动热改写并重试当前步"| A
   end
 
-  subgraph Proxy["Standalone / Proxy Mode (Cursor, Claude Code, Cline)"]
-    G["External Client"] -->|"http://127.0.0.1:18432/v1"| H["Sanitizer + SSRF Guard"]
-    H --> I["Upstream Gateway"]
-    I -->|"400/422 or HTTP 200 Error"| J["Inline Error-Rule Retry"]
+  subgraph Proxy["独立代理模式（Cursor / Claude Code / Cline）"]
+    G["外部客户端"] -->|"http://127.0.0.1:18432/v1"| H["请求清洗 + SSRF 防护"]
+    H --> I["上游中转网关"]
+    I -->|"400/422 或 HTTP 200 伪装报错"| J["同请求内联降级重试"]
     J -.-> H
-    I -->|"Split/CRLF SSE"| K["Line-Buffered SSE Normalizer"]
+    I -->|"跨包截断 / CRLF 流"| K["行缓冲 SSE 流修复器"]
     K --> G
   end
 ```
 
-## Tiered Capability Probing (L1–L4)
+## 分级能力探测矩阵（L1–L4）
 
-| Tier | Probes | What It Catches |
+| 探测层级 | 检测项 | 解决的问题 |
 | --- | --- | --- |
-| **L1 Basic** | `nonStream`, `stream`, `streamUsage`, `finishReason` | Connectivity, HTTP 200 disguised errors, missing `finish_reason`, silent `stream_options.include_usage` swallow |
-| **L2 Params** | `maxTokensField`, `store`, `developerRole`, `temperature`, `topPMutualExclusion` | `max_completion_tokens` vs `max_tokens`, `developer` role rejection or silent instruction ignore, `temperature + top_p` conflict |
-| **L3 Agent** | `singleToolCall`, `toolChoice`, `parallelToolCalls`, `strictSchema`, `toolResultReplay` | Rejected `strict: true`, rejected `parallel_tool_calls`, silent `tool_choice` ignore, missing `tool.name` on replay |
-| **L4 Advanced** | `reasoning`, `promptCaching` | `reasoning_effort` vs DeepSeek `thinking` dialect, assistant `reasoning_content` replay requirement, `cache_control` rejection |
+| **L1 基础协议** | `nonStream`、`stream`、`streamUsage`、`finishReason` | 连通性、HTTP 200 伪装报错、缺失 `finish_reason`、静默吞掉 `stream_options.include_usage` |
+| **L2 参数边界** | `maxTokensField`、`store`、`developerRole`、`temperature`、`topPMutualExclusion` | `max_completion_tokens` vs `max_tokens`、`developer` 角色报错或静默失效、`temperature + top_p` 互斥 |
+| **L3 Agent 核心** | `singleToolCall`、`toolChoice`、`parallelToolCalls`、`strictSchema`、`toolResultReplay` | 拒绝 `strict: true`、拒绝 `parallel_tool_calls`、静默忽略 `tool_choice`、回放缺少 `tool.name` |
+| **L4 进阶特性** | `reasoning`、`promptCaching` | `reasoning_effort` 与 DeepSeek `thinking` 方言识别、历史消息 `reasoning_content` 补全、`cache_control` 拒绝 |
 
-- **Reasoning-Aware Token Budgets**: Automatically widens probe token budgets (`128–256`) for reasoning models (DeepSeek-R1/V4, o1/o3/o4, Claude Thinking, Gemini 2.5+) so thinking chains don't starve answers or tool calls.
-- **429 Backoff & Dependency Pruning**: Skips dependent sub-probes when base streaming/tools fail, and backs off on `429` respecting `Retry-After`.
-- **Cooldown vs Persistent Downgrade**: Single transient errors apply a temporary TTL cooldown (`cooldownMinutes`, default 15m) before promoting to permanent `compat` after `persistDowngradeAfterHits` (default 2).
-- **413 Non-Attribution Guard**: Never misattributes `413 Payload Too Large` or context-overflow errors to `max_tokens` clamping.
+### 核心工程特性
 
-## Standalone Proxy Usage (Cursor / Claude Code / Cline)
+- **思考模型预算自适应**：自动识别推理模型（DeepSeek-R1/V4、o1/o3/o4、Claude Thinking、Gemini 2.5+），动态放宽探测 Token 预算（`128–256`），避免思考链吃光额度造成假阴性。
+- **依赖树剪枝与 429 退避**：基础流式或单工具不通时自动跳过子探针；遇到 `429` 按 `Retry-After` 指数退避，低配中转站也能稳定探测。
+- **临时冷却 vs 固化降级**：单次渠道抖动触发自愈时，默认先进入 **15 分钟临时冷却（TTL）** 保证当前轮次续命而不锁死能力；同一规则连续命中 `persistDowngradeAfterHits`（默认 2 次）后才持久化写入 DSH `llm-pi-ai` 配置。
+- **413 归因边界隔离**：绝不将 `413 Payload Too Large` 或上下文超长错误误判为 `max_tokens` 上限。
+
+## 在 DeepSeek Harness 中使用
+
+1. 打开设置 → **「模型参数适配」** 面板。
+2. 在 **「已接入模型矩阵」** 中点击 **L1–L3 快速探测** 或 **L1–L4 全量探测**，即可生成红/黄/绿能力矩阵并一键应用到 DSH 的 `llm-pi-ai` 兼容配置（支持热更新，无需重启）。
+3. 可使用 **「自定义端点实验室」** 在正式接入前直接输入 `Base URL + API Key + 模型 ID` 做全套兼容排查。
+4. 开启 **「本地适配代理」** 后可复制代理地址给外部客户端复用。
+
+## 独立代理 CLI（Cursor / Claude Code / Cline 通用）
 
 ```bash
-# Run adaptive proxy in front of any gateway
+# 为任意中转站启动本地自适应适配代理
 node bin/proxy.js --upstream https://your-gateway.example/v1 --port 18432
 
-# Or probe a model from CLI
+# 直接从命令行对某个模型运行 L1–L4 分级探测
 node bin/proxy.js --probe https://your-gateway.example/v1 --model deepseek-v4-flash --key $API_KEY
 ```
 
-## Security Guarantees
+## 安全与隐私保障
 
-- **Zero secret persistence**: API keys, `Bearer` tokens, and auth headers are redacted before saving `profiles.json`, `events.json`, or exporting diagnostic reports.
-- **Loopback + CSRF checks**: DSH Web API routes (`/api/model-adapter/*`) enforce loopback source, `Host`, and `Origin`/`Sec-Fetch-Site` validation.
-- **SSRF Protection**: Dynamic `X-Target-Base-URL` routing is disabled by default and blocks private/loopback/link-local/metadata IPs unless explicitly opted in.
+- **密钥零落盘**：API Key、`Bearer` Token 与鉴权请求头在写入 `profiles.json`、`events.json` 及导出诊断报告前全部自动脱敏。
+- **环回与跨站防护**：DSH HTTP API（`/api/model-adapter/*`）严格校验本机环回来源、`Host` 与同源 `Origin` / `Sec-Fetch-Site`。
+- **SSRF 防护**：代理默认关闭动态 `X-Target-Base-URL` 路由；开启后默认拦截环回、私网与云元数据地址（`169.254.169.254`）。
 
-## Testing
+## 运行测试
 
 ```bash
 node --test --test-reporter=spec test/*.test.js

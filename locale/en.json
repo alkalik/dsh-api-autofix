@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Model Adapter",
+    "description": "Adaptive L1-L4 LLM capability prober, runtime 400/422 self-healing middleware, and local compatibility proxy for third-party API gateways.",
+    "detail": "README.en.md"
+  }
+}
