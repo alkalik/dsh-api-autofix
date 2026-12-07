@@ -1,0 +1,60 @@
+{
+  "name": "dsh-model-adapter",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Adaptive LLM parameter prober, runtime self-healing middleware, and local compatibility proxy for DeepSeek Harness and OpenAI/Anthropic/Gemini gateways.",
+  "main": "./index.js",
+  "bin": {
+    "dsh-model-adapter-proxy": "./bin/proxy.js"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./core": "./src/core/index.js",
+    "./proxy": "./src/proxy/server.js",
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "bin",
+    "src"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "llm-adapter",
+    "capability-probing",
+    "self-healing",
+    "openai-proxy"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.2",
+    "@deepseek-ai/dsh-credentials": "^0.2.0-rc.1",
+    "@deepseek-ai/dsh-llm": "^0.2.0-rc.1",
+    "@deepseek-ai/dsh-settings": "^0.2.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.18.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "proxy": "node bin/proxy.js"
+  },
+  "license": "MIT"
+}

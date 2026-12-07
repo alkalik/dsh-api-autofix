@@ -1,0 +1,13 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env
+.env.*
+coverage/
+dist/
+profiles.json
+events.json
+custom-rules.json
+settings.json

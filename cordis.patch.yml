@@ -1,0 +1,15 @@
+- insert:
+    - id: model-adapter
+      name: 'dsh-model-adapter'
+      config:
+        enabled: true
+        autoHeal: true
+        autoApplyToDsh: true
+        maxHealsPerStep: 3
+        persistDowngradeAfterHits: 2
+        cooldownMinutes: 15
+        profileTtlHours: 24
+        probeMinDelayMs: 200
+        proxyEnabled: false
+        proxyHost: '127.0.0.1'
+        proxyPort: 18432
