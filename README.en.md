@@ -1,59 +1,25 @@
-# dsh-model-adapter
+# 🩺 dsh-api-autofix
 
-[中文说明](./README.md)
+[中文文档](./README.md)
 
-Adaptive LLM Parameter Prober, Runtime Self-Healing Middleware, and Local Compatibility Proxy for **DeepSeek Harness (DSH)**, Cursor, Claude Code, Cline, and any OneAPI / NewAPI / LiteLLM / custom model gateway.
+**Relay API Compatibility Prober & Runtime Self-Healer for DeepSeek Harness (DSH)**
 
-## Why?
+Eliminate `400` parameter errors, broken tool calls, and silent gateway failures across OneAPI, NewAPI, LiteLLM, and custom relays — via **pure DSH native integration** (zero external proxy).
 
-Third-party LLM gateways and multi-channel relays frequently alter OpenAI / Anthropic / Gemini protocol behavior:
-- Rejecting `store`, `developer` role, `max_completion_tokens`, `stream_options`, `parallel_tool_calls`, or `strict: true` JSON schemas with `400/422` (or **HTTP 200 disguised JSON errors**).
-- **Silent failures**: returning HTTP `200` while dropping streaming `usage`, ignoring `tool_choice`, or eating all `max_tokens` during reasoning.
-- **Channel drift**: a single model alias polling across heterogeneous upstreams changes behavior mid-session.
+## Highlights
 
-`dsh-model-adapter` solves this with **L1–L4 capability probing + runtime error-driven self-healing + optional local adaptive proxy**.
+1. **Pre-Flight Endpoint Diagnostics**: Strips pasted `/chat/completions`, `/responses`, `/messages` suffixes; auto-retries `/v1` on `404`; suggests fallback protocols on `404/405`; fetches `/v1/models` with Top-3 fuzzy model matching.
+2. **Tiered L1–L4 Capability Prober**: Low-cost text probes (`max_tokens=16`), generous `128–256` budgets for L3/L4 reasoning & tool probes, non-default sampling exclusion (`0.7`/`0.9`), controlled `developer` vs `system` experiments, `1x1 PNG` vision probes (`l2.visionInput`), and HTTP 200 disguised SSE error detection.
+3. **Runtime Native Hooks + Live `llm-pi-ai` Sync**:
+   - `agent/request`: Clamps `maxTokens` and strips unsupported `temperature`, `top_p`, `parallel_tool_calls`, `tool_choice`, tool `strict`, and nested `cache_control`.
+   - `llm/stream`: Detects in-band errors, usage/reasoning drift, and assimilates silent `maxTokens` truncation (`>= 2048` floor).
+   - `agent/request-error`: Cooldown-protected 400/422 self-healing (`{ kind: 'retry' }`), passive `contextWindow` learning without compaction-loop retries, strict `413` protection, and `cacheRetention: 'none'` disabling.
+   - **One-Click Snapshot Rollback**: Automatically snapshots pre-adapter `llm-pi-ai` settings for instant rollback from the Settings UI.
 
-## Architecture
-
-```mermaid
-flowchart LR
-  subgraph DSH["DeepSeek Harness Native Mode"]
-    A["Agent Loop"] -->|"agent/request"| B["MaxTokens Clamp"]
-    B -->|"llm.prepareCall"| C["llm-pi-ai Adapter"]
-    C -->|"llm/stream"| D["Silent-Drift Observer"]
-    D -->|"400/422 Error"| E["agent/request-error Self-Heal"]
-    E -->|"1st hit: Cooldown TTL<br/>N hits: Persist"| F["Serialized Store +<br/>ctx.settings.mutate"]
-    F -.->|"Live Hot-Patch & Retry"| A
-  end
-
-  subgraph Proxy["Standalone / Proxy Mode (Cursor, Claude Code, Cline)"]
-    G["External Client"] -->|"http://127.0.0.1:18432/v1"| H["Sanitizer + SSRF Guard"]
-    H --> I["Upstream Gateway"]
-    I -->|"400/422 or HTTP 200 Error"| J["Inline Error-Rule Retry"]
-    J -.-> H
-    I -->|"Split/CRLF SSE"| K["Line-Buffered SSE Normalizer"]
-    K --> G
-  end
-```
-
-## Tiered Capability Probing (L1–L4)
-
-| Tier | Probes | What It Catches |
-| --- | --- | --- |
-| **L1 Basic** | `nonStream`, `stream`, `streamUsage`, `finishReason` | Connectivity, HTTP 200 disguised errors, missing `finish_reason`, silent `stream_options.include_usage` swallow |
-| **L2 Params** | `maxTokensField`, `store`, `developerRole`, `temperature`, `topPMutualExclusion` | `max_completion_tokens` vs `max_tokens`, `developer` role rejection or silent instruction ignore, `temperature + top_p` conflict |
-| **L3 Agent** | `singleToolCall`, `toolChoice`, `parallelToolCalls`, `strictSchema`, `toolResultReplay` | Rejected `strict: true`, rejected `parallel_tool_calls`, silent `tool_choice` ignore, missing `tool.name` on replay |
-| **L4 Advanced** | `reasoning`, `promptCaching` | `reasoning_effort` vs DeepSeek `thinking` dialect, assistant `reasoning_content` replay requirement, `cache_control` rejection |
-
-## Standalone Proxy Usage
+## Install & Test
 
 ```bash
-node bin/proxy.js --upstream https://your-gateway.example/v1 --port 18432
-node bin/proxy.js --probe https://your-gateway.example/v1 --model deepseek-v4-flash --key $API_KEY
-```
-
-## Testing
-
-```bash
+dsh plugin add dsh-api-autofix
+# or
 node --test --test-reporter=spec test/*.test.js
 ```

@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "模型参数适配 (Model Adapter)",
-    "description": "面向中转站/聚合网关的 L1–L4 模型能力探测、运行时 400/422 无感降级自愈引擎，并内置兼容 Cursor / Claude Code / Cline 的本地适配代理。",
+    "title": "API 兼容体检与自愈 (dsh-api-autofix)",
+    "description": "DeepSeek Harness (DSH) 中转 API 兼容体检与报错自动修复插件：L1–L4 能力探测、接入前置纠错、运行时 400/422 无感降级与全链路热同步。",
     "detail": "README.md"
   }
 }

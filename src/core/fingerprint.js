@@ -1,5 +1,5 @@
 /**
- * Endpoint fingerprinting and secret redaction utilities.
+ * Endpoint fingerprinting, base URL sanitization, and secret redaction utilities.
  * Generates deterministic fingerprints from (baseURL, modelId, api) while
  * ensuring API keys, bearer tokens, and sensitive headers never leak into
  * persisted profiles or exported diagnostic reports.
@@ -14,21 +14,37 @@ export const SUPPORTED_APIS = [
 ]
 
 /**
+ * Strip accidentally pasted endpoint path suffixes (such as `/chat/completions`,
+ * `/responses`, `/messages`, `:generateContent`, `:streamGenerateContent`) and
+ * trailing slashes so user-supplied base URLs normalize cleanly before probing.
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+export function sanitizeInputBaseUrl(rawUrl) {
+  const trimmed = String(rawUrl ?? '').trim()
+  if (!trimmed) return ''
+  const stripSuffix = (pathStr) => pathStr
+    .replace(/(?::generateContent|:streamGenerateContent)$/i, '')
+    .replace(/\/+(?:chat\/completions|completions|responses|messages)\/*$/i, '')
+    .replace(/\/+$/, '')
+
+  try {
+    const u = new URL(trimmed)
+    const pathname = stripSuffix(u.pathname)
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${pathname}`
+  } catch {
+    return stripSuffix(trimmed)
+  }
+}
+
+/**
  * Normalize a provider base URL for consistent fingerprinting.
- * Strips trailing slashes and lowercases scheme + host.
+ * Cleans pasted endpoint suffixes, strips trailing slashes, and lowercases scheme + host.
  * @param {string} rawUrl
  * @returns {string}
  */
 export function normalizeBaseUrl(rawUrl) {
-  const trimmed = String(rawUrl ?? '').trim()
-  if (!trimmed) return ''
-  try {
-    const u = new URL(trimmed)
-    const pathname = u.pathname.replace(/\/+$/, '')
-    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${pathname}`
-  } catch {
-    return trimmed.replace(/\/+$/, '')
-  }
+  return sanitizeInputBaseUrl(rawUrl)
 }
 
 /**

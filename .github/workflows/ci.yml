@@ -18,5 +18,5 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Run unit and integration tests
         run: node --test --test-reporter=spec test/*.test.js
-      - name: Verify standalone CLI entrypoint
-        run: node bin/proxy.js --help
+      - name: Verify Cordis Config schema & exports
+        run: node -e "import('./index.js').then(m => { const c = m.Config['~standard'].validate({ enabled: true }); if (!c?.value?.enabled) process.exit(1); })"

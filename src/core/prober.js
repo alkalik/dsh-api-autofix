@@ -1,12 +1,21 @@
 /**
- * Tiered Capability Prober (L1 - L4) with dependency-tree pruning,
- * dynamic reasoning-model token budgets, 429 rate-limit backoff,
- * HTTP 200 in-band error detection, and silent-failure checks.
+ * Tiered Capability Prober (L1 - L4) with:
+ *  - Pre-flight baseURL normalization, /v1 auto-completion on 404, protocol fallback discovery,
+ *    and /v1/models fuzzy model matching
+ *  - Minimal 1x1 PNG vision input probe (l2.visionInput)
+ *  - Generous L3/L4 token budgets (128-256) and reasoning-only response recognition
+ *  - Non-default sampling probes (temperature=0.7, top_p=0.9) with explicit exclusion fallback
+ *  - Controlled developer vs system compliance experiment
+ *  - Bidirectional reasoning_content & HTTP 200 in-band SSE error detection
  */
 import { createEmptyProfile, synthesizeProfileConfig } from './compat-schema.js'
-import { endpointFingerprint, normalizeApiProtocol, redactSecretText } from './fingerprint.js'
+import { endpointFingerprint, normalizeApiProtocol, redactSecretText, sanitizeInputBaseUrl } from './fingerprint.js'
 
 const REASONING_MODEL_HINT = /(?:^|\/|-|_)(?:r1|o1|o3|o4|qwq|reason|think)(?:$|-|_|\.|v)|deepseek-v4|gpt-[56]|claude-.*(?:thinking|4\.[5-9]|3\.7)|gemini-2\.5|gemini-3|qwen3/i
+
+/** Valid 1x1 transparent PNG (67 bytes base64) for minimal-cost vision input probing. */
+export const MINIMAL_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 
 function isLikelyReasoningModel(modelId) {
   return REASONING_MODEL_HINT.test(String(modelId ?? ''))
@@ -49,24 +58,130 @@ function buildAuthHeaders(api, apiKey, extraHeaders = {}) {
 }
 
 function buildEndpointUrl(baseURL, api, modelId, stream = false) {
-  const base = String(baseURL ?? '').replace(/\/+$/, '')
+  const base = sanitizeInputBaseUrl(baseURL)
   if (api === 'openai-completions') {
-    return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`
+    return `${base}/chat/completions`
   }
   if (api === 'openai-responses') {
-    return base.endsWith('/responses') ? base : `${base}/responses`
+    return `${base}/responses`
   }
   if (api === 'anthropic-messages') {
-    return base.endsWith('/messages') ? base : `${base}/messages`
+    return `${base}/messages`
   }
   if (api === 'google-generative-ai') {
     const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent'
-    if (base.includes(':generateContent') || base.includes(':streamGenerateContent')) return base
     return base.includes('/models/')
       ? `${base}:${action}`
       : `${base}/models/${encodeURIComponent(modelId)}:${action}`
   }
   return `${base}/chat/completions`
+}
+
+function hasV1Suffix(baseURL) {
+  try {
+    const p = new URL(baseURL).pathname.replace(/\/+$/, '')
+    return /\/v1$/i.test(p)
+  } catch {
+    return /\/v1$/i.test(String(baseURL ?? '').replace(/\/+$/, ''))
+  }
+}
+
+/** Compute Levenshtein edit distance for fuzzy Model ID suggestions. */
+function levenshtein(a, b) {
+  const s1 = a.toLowerCase()
+  const s2 = b.toLowerCase()
+  const dp = Array.from({ length: s2.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= s1.length; i++) {
+    let prev = i - 1
+    dp[0] = i
+    for (let j = 1; j <= s2.length; j++) {
+      const tmp = dp[j]
+      dp[j] = s1[i - 1] === s2[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1])
+      prev = tmp
+    }
+  }
+  return dp[s2.length]
+}
+
+/**
+ * Find up to `limit` similar Model IDs from an available models list.
+ * @param {string} targetModel
+ * @param {string[]} availableModels
+ * @param {number} [limit]
+ * @returns {string[]}
+ */
+export function findSimilarModels(targetModel, availableModels, limit = 3) {
+  const target = String(targetModel ?? '').trim().toLowerCase()
+  if (!target || !Array.isArray(availableModels) || availableModels.length === 0) return []
+  const scored = availableModels
+    .filter(m => typeof m === 'string' && m.trim().length > 0)
+    .map((candidate) => {
+      const lc = candidate.toLowerCase()
+      const dist = levenshtein(target, lc)
+      const containsBonus = (lc.includes(target) || target.includes(lc)) ? -10 : 0
+      const targetTokens = new Set(target.split(/[-_/:.]+/).filter(Boolean))
+      const candTokens = lc.split(/[-_/:.]+/).filter(Boolean)
+      const overlap = candTokens.filter(t => targetTokens.has(t)).length
+      return { candidate, score: dist + containsBonus - overlap * 2 }
+    })
+    .sort((a, b) => a.score - b.score || a.candidate.localeCompare(b.candidate))
+  return scored.slice(0, limit).map(s => s.candidate)
+}
+
+/**
+ * Fetch available model IDs from `/models` (retrying `/v1/models` on 404 if needed).
+ * @param {{ baseURL: string; api?: string; apiKey?: string; headers?: Record<string, string>; fetchImpl?: typeof fetch; signal?: AbortSignal }} opts
+ * @returns {Promise<{ ok: boolean; models: string[]; resolvedBaseURL?: string; status?: number; error?: string }>}
+ */
+export async function fetchAvailableModels(opts) {
+  const fetchImpl = opts.fetchImpl ?? globalThis.fetch
+  const api = normalizeApiProtocol(opts.api)
+  const cleanBase = sanitizeInputBaseUrl(opts.baseURL)
+  if (!cleanBase) return { ok: false, models: [], error: 'baseURL is empty' }
+  const headers = buildAuthHeaders(api, opts.apiKey, opts.headers)
+  delete headers['content-type']
+
+  const candidates = [cleanBase]
+  if (api !== 'google-generative-ai' && !hasV1Suffix(cleanBase)) {
+    candidates.push(`${cleanBase}/v1`)
+  }
+
+  let lastStatus = 0
+  let lastError = ''
+  for (const base of candidates) {
+    const url = api === 'google-generative-ai' ? `${base}/models` : `${base}/models`
+    try {
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        headers,
+        signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
+      })
+      lastStatus = res.status
+      if (!res.ok) {
+        lastError = `HTTP ${res.status}`
+        if (res.status === 404) continue
+        break
+      }
+      const json = await res.json().catch(() => null)
+      const rawList = Array.isArray(json?.data)
+        ? json.data
+        : Array.isArray(json?.models)
+          ? json.models
+          : Array.isArray(json)
+            ? json
+            : []
+      const models = [...new Set(
+        rawList
+          .map(item => (typeof item === 'string' ? item : item?.id ?? item?.name ?? ''))
+          .map(id => String(id).replace(/^models\//, '').trim())
+          .filter(Boolean),
+      )].slice(0, 500)
+      return { ok: true, models, resolvedBaseURL: base, status: res.status }
+    } catch (err) {
+      lastError = redactSecretText(err instanceof Error ? err.message : String(err))
+    }
+  }
+  return { ok: false, models: [], status: lastStatus, error: lastError || `HTTP ${lastStatus}` }
 }
 
 /**
@@ -155,10 +270,17 @@ function extractOpenAiErrorMessage(status, text, parsed) {
   return redactSecretText(`${status}: ${String(msg ?? 'Unknown error').slice(0, 400)}`)
 }
 
-function detectInBandSseError(events) {
-  for (const ev of events) {
-    if (ev.data?.error) return ev.data
-    if (ev.event === 'error' && ev.data) return ev.data
+export function detectInBandSseError(events) {
+  for (const ev of events ?? []) {
+    if (ev?.data?.error) return ev.data
+    if (ev?.data?.type === 'error') return ev.data
+    if (ev?.event === 'error' && ev?.data) return ev.data
+    if (typeof ev?.raw === 'string' && /^\s*\{\s*"error"\s*:/.test(ev.raw)) {
+      try {
+        const parsed = JSON.parse(ev.raw)
+        if (parsed?.error) return parsed
+      } catch {}
+    }
   }
   return null
 }
@@ -219,7 +341,6 @@ async function sendProbeRequest({
       const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
       if (expectStream || contentType.includes('text/event-stream')) {
         const sse = await parseSseEvents(response)
-        // Disguised HTTP 200 JSON error (either raw JSON or in-band SSE error frame)
         const inBand = detectInBandSseError(sse.events)
         if (inBand) {
           const st = Number(inBand?.error?.code ?? inBand?.status ?? 400)
@@ -284,7 +405,7 @@ async function sendProbeRequest({
 
 function makeProbeResult(status, summary, extra = {}) {
   return {
-    status, // 'pass' | 'warn' | 'fail' | 'skipped'
+    status, // 'pass' | 'warn' | 'fail' | 'na' | 'skipped'
     summary,
     at: Date.now(),
     ...extra,
@@ -330,6 +451,144 @@ function summarizeOpenAiSse(events) {
   return { text, reasoning, hasFinishReason, finishReason, usage, toolCalls: [...toolCalls.values()] }
 }
 
+/** Shared non-default sampling probe (temperature=0.7, top_p=0.9) with explicit exclusion fallback. */
+async function probeSamplingParameters({ call, pace, record, makePayload }) {
+  await pace()
+  const l2Temp = await call(makePayload({ temperature: 0.7 }), false)
+  if (l2Temp.ok) {
+    record(2, 'l2.temperature', makeProbeResult('pass', 'Accepts non-default temperature=0.7', { httpStatus: l2Temp.status }))
+    await pace()
+    const l2Both = await call(makePayload({ temperature: 0.7, top_p: 0.9 }), false)
+    if (l2Both.ok) {
+      record(2, 'l2.topPMutualExclusion', makeProbeResult('pass', 'Accepts temperature=0.7 + top_p=0.9 together', {
+        httpStatus: l2Both.status,
+        details: { tempAndTopP: true },
+      }))
+    } else {
+      record(2, 'l2.topPMutualExclusion', makeProbeResult('fail', `Rejects temperature + top_p together (will keep temperature & strip top_p): ${l2Both.errorMessage}`, {
+        httpStatus: l2Both.status,
+        details: { tempAndTopP: false, topPOnlyPass: false },
+      }))
+    }
+    return
+  }
+
+  record(2, 'l2.temperature', makeProbeResult('fail', `Rejects temperature=0.7: ${l2Temp.errorMessage}`, { httpStatus: l2Temp.status }))
+  // Temperature failed -> probe standalone top_p=0.9 to distinguish temp-only restriction vs both invalid
+  await pace()
+  const l2TopOnly = await call(makePayload({ top_p: 0.9 }), false)
+  if (l2TopOnly.ok) {
+    record(2, 'l2.topPMutualExclusion', makeProbeResult('warn', 'Temperature rejected, standalone top_p=0.9 works (will strip temperature & keep top_p)', {
+      httpStatus: l2TopOnly.status,
+      details: { topPOnlyPass: true },
+    }))
+  } else {
+    record(2, 'l2.topPMutualExclusion', makeProbeResult('fail', `Both temperature and top_p rejected (will strip both): ${l2TopOnly.errorMessage}`, {
+      httpStatus: l2TopOnly.status,
+      details: { topPOnlyPass: false },
+    }))
+  }
+}
+
+/** Shared controlled developer vs system compliance probe. */
+async function probeDeveloperRoleControl({ call, pace, record, makeDevPayload, makeSysPayload, extractChoiceText }) {
+  await pace()
+  const l2Dev = await call(makeDevPayload(), false)
+  if (!l2Dev.ok) {
+    record(2, 'l2.developerRole', makeProbeResult('fail', `Rejects developer role: ${l2Dev.errorMessage}`, { httpStatus: l2Dev.status }))
+    return
+  }
+  const { reply, reasoning, truncated } = extractChoiceText(l2Dev)
+  if (/pineapple/i.test(reply) || (!reply && reasoning && truncated)) {
+    record(2, 'l2.developerRole', makeProbeResult('pass', !reply ? 'Accepts developer role (thinking truncated at probe budget)' : 'Accepts and obeys developer role', { httpStatus: l2Dev.status }))
+    return
+  }
+
+  // Control experiment: send exact same instruction as `system` role
+  await pace()
+  const l2Sys = await call(makeSysPayload(), false)
+  const sysText = l2Sys.ok ? extractChoiceText(l2Sys).reply : ''
+  if (l2Sys.ok && /pineapple/i.test(sysText)) {
+    record(2, 'l2.developerRole', makeProbeResult('warn', 'Developer role silently ignored while system role control obeyed instruction — recommend system role', {
+      httpStatus: l2Dev.status,
+      details: { controlConfirmed: true },
+    }))
+  } else {
+    record(2, 'l2.developerRole', makeProbeResult('pass', 'Developer & system control behaved identically (model did not follow verbatim keyword, no role swallow detected)', {
+      httpStatus: l2Dev.status,
+      details: { controlConfirmed: false },
+    }))
+  }
+}
+
+/** Pre-flight recovery when L1 fails with 404/405 or model_not_found. */
+async function runPreflightDiagnosis({ rawBaseURL, cleanBaseURL, api, modelId, apiKey, headers, fetchImpl, signal, buildBasePayload }) {
+  const suggestions = {}
+  if (cleanBaseURL !== String(rawBaseURL ?? '').trim().replace(/\/+$/, '')) {
+    suggestions.normalizedBaseURL = cleanBaseURL
+  }
+
+  const initialBudget = isLikelyReasoningModel(modelId) ? 128 : 16
+  let activeBaseURL = cleanBaseURL
+  const tryBase = async (base, protocol) => sendProbeRequest({
+    fetchImpl,
+    url: buildEndpointUrl(base, protocol, modelId, false),
+    headers: buildAuthHeaders(protocol, apiKey, headers),
+    body: buildBasePayload(protocol, initialBudget),
+    expectStream: false,
+    timeoutMs: 15000,
+    signal,
+  })
+
+  let probe = await tryBase(activeBaseURL, api)
+
+  // Step A: Auto-append /v1 on 404 for OpenAI/Anthropic endpoints without /v1
+  if (!probe.ok && probe.status === 404 && api !== 'google-generative-ai' && !hasV1Suffix(activeBaseURL)) {
+    const v1Base = `${activeBaseURL}/v1`
+    const retryV1 = await tryBase(v1Base, api)
+    if (retryV1.ok || retryV1.status !== 404) {
+      activeBaseURL = v1Base
+      suggestions.normalizedBaseURL = v1Base
+      probe = retryV1
+    }
+  }
+
+  // Step B: Protocol dialect fallback on 404/405
+  if (!probe.ok && (probe.status === 404 || probe.status === 405)) {
+    const fallbackOrder = api === 'openai-completions'
+      ? ['openai-responses', 'anthropic-messages']
+      : api === 'openai-responses'
+        ? ['openai-completions', 'anthropic-messages']
+        : ['openai-completions']
+    for (const candidateApi of fallbackOrder) {
+      const fb = await tryBase(activeBaseURL, candidateApi)
+      if (fb.ok) {
+        suggestions.recommendedApi = candidateApi
+        break
+      }
+    }
+  }
+
+  // Step C: Fuzzy model lookup on 404 or model_not_found
+  const errMsg = String(probe.errorMessage ?? '')
+  if (!probe.ok && (probe.status === 404 || /model_not_found|model[^.\n]*not found|does not exist|no such model/i.test(errMsg))) {
+    const listRes = await fetchAvailableModels({
+      baseURL: activeBaseURL,
+      api,
+      apiKey,
+      headers,
+      fetchImpl,
+      signal,
+    })
+    if (listRes.ok && listRes.models.length > 0) {
+      const similar = findSimilarModels(modelId, listRes.models, 3)
+      if (similar.length > 0) suggestions.similarModels = similar
+    }
+  }
+
+  return { activeBaseURL, firstProbe: probe, suggestions }
+}
+
 /**
  * Run tiered L1-L4 probes against a target endpoint.
  */
@@ -339,10 +598,36 @@ export async function probeEndpoint(opts) {
   const maxTier = opts.maxTier ?? 4
   const minDelayMs = opts.minDelayMs ?? 200
   const timeoutMs = opts.timeoutMs ?? 25000
-  const fp = endpointFingerprint({ baseURL: opts.baseURL, modelId: opts.modelId, api })
+  const cleanBaseURL = sanitizeInputBaseUrl(opts.baseURL)
+  const fp = endpointFingerprint({ baseURL: cleanBaseURL, modelId: opts.modelId, api })
   const profile = createEmptyProfile(fp, opts.ttlMs ?? 24 * 3600 * 1000)
-  const headers = buildAuthHeaders(api, opts.apiKey, opts.headers)
 
+  const buildBasePayload = (protocol, budget) => {
+    if (protocol === 'openai-responses') return { model: opts.modelId, input: 'Reply OK', max_output_tokens: budget, stream: false }
+    if (protocol === 'anthropic-messages') return { model: opts.modelId, max_tokens: budget, messages: [{ role: 'user', content: 'Reply OK' }], stream: false }
+    if (protocol === 'google-generative-ai') return { contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }], generationConfig: { maxOutputTokens: budget } }
+    return { model: opts.modelId, messages: [{ role: 'user', content: 'Reply OK' }], max_tokens: budget, stream: false }
+  }
+
+  // Pre-flight baseURL & /v1 & protocol & model discovery on initial failure
+  let activeBaseURL = cleanBaseURL
+  const preflight = await runPreflightDiagnosis({
+    rawBaseURL: opts.baseURL,
+    cleanBaseURL,
+    api,
+    modelId: opts.modelId,
+    apiKey: opts.apiKey,
+    headers: opts.headers,
+    fetchImpl,
+    signal: opts.signal,
+    buildBasePayload,
+  })
+  activeBaseURL = preflight.activeBaseURL
+  if (Object.keys(preflight.suggestions).length > 0) {
+    profile.suggestions = preflight.suggestions
+  }
+
+  const headers = buildAuthHeaders(api, opts.apiKey, opts.headers)
   const record = (tier, probeId, result) => {
     profile.probes[probeId] = result
     opts.onProgress?.({ probeId, tier, result })
@@ -350,7 +635,7 @@ export async function probeEndpoint(opts) {
   const pace = () => sleep(minDelayMs, opts.signal)
   const call = (payload, stream = false) => sendProbeRequest({
     fetchImpl,
-    url: buildEndpointUrl(opts.baseURL, api, opts.modelId, stream),
+    url: buildEndpointUrl(activeBaseURL, api, opts.modelId, stream),
     headers,
     body: payload,
     expectStream: stream,
@@ -359,13 +644,13 @@ export async function probeEndpoint(opts) {
   })
 
   if (api === 'openai-completions') {
-    await runOpenAiCompletionsProbes({ opts, profile, record, pace, call, maxTier })
+    await runOpenAiCompletionsProbes({ opts, profile, record, pace, call, maxTier, initialProbe: preflight.firstProbe })
   } else if (api === 'openai-responses') {
-    await runOpenAiResponsesProbes({ opts, profile, record, pace, call, maxTier })
+    await runOpenAiResponsesProbes({ opts, profile, record, pace, call, maxTier, initialProbe: preflight.firstProbe })
   } else if (api === 'anthropic-messages') {
-    await runAnthropicProbes({ opts, profile, record, pace, call, maxTier })
+    await runAnthropicProbes({ opts, profile, record, pace, call, maxTier, initialProbe: preflight.firstProbe })
   } else {
-    await runGeminiProbes({ opts, profile, record, pace, call, maxTier })
+    await runGeminiProbes({ opts, profile, record, pace, call, maxTier, initialProbe: preflight.firstProbe })
   }
 
   const synth = synthesizeProfileConfig(profile)
@@ -373,27 +658,25 @@ export async function probeEndpoint(opts) {
   profile.overrides = synth.overrides
   profile.probedAt = Date.now()
   profile.lastUpdatedAt = profile.probedAt
-  const probeValues = Object.values(profile.probes)
+  const probeValues = Object.entries(profile.probes)
   const l1Ok = profile.probes['l1.nonStream']?.status === 'pass' || profile.probes['l1.stream']?.status === 'pass'
+  const coreDegraded = probeValues.some(([id, v]) => !id.startsWith('l4.') && (v.status === 'fail' || v.status === 'warn'))
+  const l4ExplicitReject = probeValues.some(([id, v]) => id.startsWith('l4.') && v.status === 'fail')
   if (!l1Ok) profile.status = 'failed'
-  else if (probeValues.some(v => v.status === 'fail' || v.status === 'warn')) profile.status = 'degraded'
+  else if (coreDegraded || l4ExplicitReject) profile.status = 'degraded'
   else profile.status = 'probed'
   return profile
 }
 
-async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, maxTier }) {
+async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, maxTier, initialProbe }) {
   const model = opts.modelId
   let isReasoningModel = isLikelyReasoningModel(model)
   const basicBudget = () => (isReasoningModel ? 128 : 16)
-  const toolBudget = () => (isReasoningModel ? 256 : 64)
+  // L3 and L4 always use generous 128-256 token budgets to avoid starving thinking/tool schemas
+  const toolBudget = () => (isReasoningModel ? 256 : 128)
+  const l4Budget = 256
 
-  // L1.1 Non-streaming basic connectivity
-  let l1Base = await call({
-    model,
-    messages: [{ role: 'user', content: 'Reply OK' }],
-    max_tokens: basicBudget(),
-    stream: false,
-  }, false)
+  let l1Base = initialProbe
   let preferredMaxField = 'max_tokens'
 
   if (!l1Base.ok && l1Base.status === 400 && /max_completion_tokens/i.test(l1Base.errorMessage ?? '')) {
@@ -407,17 +690,20 @@ async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, m
   }
 
   if (!l1Base.ok) {
-    record(1, 'l1.nonStream', makeProbeResult('fail', l1Base.errorMessage, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
-    if (l1Base.status === 401 || l1Base.status === 403 || l1Base.status === 0) return
+    const hints = []
+    if (profile.suggestions?.recommendedApi) hints.push(`建议切换协议: ${profile.suggestions.recommendedApi}`)
+    if (profile.suggestions?.similarModels?.length) hints.push(`相似模型建议: ${profile.suggestions.similarModels.join(', ')}`)
+    const summary = hints.length ? `${l1Base.errorMessage} (${hints.join('; ')})` : l1Base.errorMessage
+    record(1, 'l1.nonStream', makeProbeResult('fail', summary, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
+    if (l1Base.status === 401 || l1Base.status === 403 || l1Base.status === 0 || l1Base.status === 404) return
   } else {
     const choice0 = l1Base.json?.choices?.[0]
     const msg0 = choice0?.message ?? {}
     const content = msg0.content ?? ''
-    const reasoning = msg0.reasoning_content ?? msg0.reasoning ?? ''
+    const reasoning = msg0.reasoning_content ?? msg0.reasoning ?? msg0.reasoning_text ?? ''
     if (reasoning.length > 0 || (choice0?.finish_reason === 'length' && !content)) {
       isReasoningModel = true
     }
-    // If truncated by reasoning on first try with small budget, retry once with 192 tokens
     if (!content && choice0?.finish_reason === 'length' && basicBudget() < 192) {
       await pace()
       const escalated = await call({
@@ -430,12 +716,16 @@ async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, m
     }
     const finalMsg = l1Base.json?.choices?.[0]?.message ?? {}
     const finalText = finalMsg.content ?? ''
-    const finalReasoning = finalMsg.reasoning_content ?? finalMsg.reasoning ?? ''
+    const finalReasoning = finalMsg.reasoning_content ?? finalMsg.reasoning ?? finalMsg.reasoning_text ?? ''
     profile.latencyMs = l1Base.latencyMs
     if (!finalText && !finalReasoning && !l1Base.json?.choices?.length) {
       record(1, 'l1.nonStream', makeProbeResult('warn', 'HTTP 200 but empty choices payload (silent failure)', { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
     } else {
-      record(1, 'l1.nonStream', makeProbeResult('pass', `Non-stream OK${preferredMaxField === 'max_completion_tokens' ? ' (requires max_completion_tokens)' : ''}${isReasoningModel ? ' [reasoning budget]' : ''}`, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
+      const extraNotes = []
+      if (preferredMaxField === 'max_completion_tokens') extraNotes.push('requires max_completion_tokens')
+      if (isReasoningModel) extraNotes.push('reasoning output OK')
+      if (profile.suggestions?.normalizedBaseURL) extraNotes.push(`normalized baseURL: ${profile.suggestions.normalizedBaseURL}`)
+      record(1, 'l1.nonStream', makeProbeResult('pass', `Non-stream OK${extraNotes.length ? ` (${extraNotes.join(', ')})` : ''}`, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
     }
   }
 
@@ -523,53 +813,68 @@ async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, m
     record(2, 'l2.store', makeProbeResult('fail', `Rejects store parameter: ${l2Store.errorMessage}`, { httpStatus: l2Store.status }))
   }
 
-  // L2.3 developer role vs system role (use larger token budget for reasoning models so thinking doesn't eat the answer)
-  await pace()
+  // L2.3 developer role vs system control experiment
   const devBudget = isReasoningModel ? 256 : 32
-  const l2Dev = await call({
-    model,
-    [preferredMaxField]: devBudget,
-    stream: false,
-    messages: [
-      { role: 'developer', content: 'Reply only with the word PINEAPPLE.' },
-      { role: 'user', content: 'Respond now.' },
-    ],
-  }, false)
-  if (l2Dev.ok) {
-    const devChoice = l2Dev.json?.choices?.[0]
-    const reply = String(devChoice?.message?.content ?? '')
-    const devReason = String(devChoice?.message?.reasoning_content ?? devChoice?.message?.reasoning ?? '')
-    if (/pineapple/i.test(reply)) {
-      record(2, 'l2.developerRole', makeProbeResult('pass', 'Accepts and obeys developer role', { httpStatus: l2Dev.status }))
-    } else if (!reply && devReason && devChoice?.finish_reason === 'length') {
-      record(2, 'l2.developerRole', makeProbeResult('pass', 'Accepts developer role (thinking truncated at probe budget)', { httpStatus: l2Dev.status }))
-    } else {
-      record(2, 'l2.developerRole', makeProbeResult('warn', 'Accepted developer role (HTTP 200) but did not follow instruction — recommend system role', { httpStatus: l2Dev.status }))
-    }
-  } else {
-    record(2, 'l2.developerRole', makeProbeResult('fail', `Rejects developer role: ${l2Dev.errorMessage}`, { httpStatus: l2Dev.status }))
-  }
+  await probeDeveloperRoleControl({
+    call,
+    pace,
+    record,
+    makeDevPayload: () => ({
+      model,
+      [preferredMaxField]: devBudget,
+      stream: false,
+      messages: [
+        { role: 'developer', content: 'Reply only with the word PINEAPPLE.' },
+        { role: 'user', content: 'Respond now.' },
+      ],
+    }),
+    makeSysPayload: () => ({
+      model,
+      [preferredMaxField]: devBudget,
+      stream: false,
+      messages: [
+        { role: 'system', content: 'Reply only with the word PINEAPPLE.' },
+        { role: 'user', content: 'Respond now.' },
+      ],
+    }),
+    extractChoiceText: (res) => {
+      const ch = res.json?.choices?.[0]
+      return {
+        reply: String(ch?.message?.content ?? ''),
+        reasoning: String(ch?.message?.reasoning_content ?? ch?.message?.reasoning ?? ''),
+        truncated: ch?.finish_reason === 'length',
+      }
+    },
+  })
 
-  // L2.4 temperature & top_p mutual exclusion
+  // L2.4 sampling parameters (non-default temperature=0.7 & top_p=0.9 + mutual exclusion)
+  await probeSamplingParameters({
+    call,
+    pace,
+    record,
+    makePayload: (extra) => baseBody({ messages: [{ role: 'user', content: 'Hi' }], ...extra }),
+  })
+
+  // L2.5 Minimal 1x1 PNG Vision Input probe
   await pace()
-  const l2Temp = await call(baseBody({ messages: [{ role: 'user', content: 'Hi' }], temperature: 0.5 }), false)
-  if (l2Temp.ok) {
-    record(2, 'l2.temperature', makeProbeResult('pass', 'Accepts temperature=0.5', { httpStatus: l2Temp.status }))
-    await pace()
-    const l2Both = await call(baseBody({ messages: [{ role: 'user', content: 'Hi' }], temperature: 0.5, top_p: 0.9 }), false)
-    if (l2Both.ok) {
-      record(2, 'l2.topPMutualExclusion', makeProbeResult('pass', 'Accepts temperature + top_p together', { httpStatus: l2Both.status }))
-    } else {
-      record(2, 'l2.topPMutualExclusion', makeProbeResult('fail', `Rejects temperature + top_p together: ${l2Both.errorMessage}`, { httpStatus: l2Both.status }))
-    }
+  const l2Vision = await call(baseBody({
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Reply OK' },
+        { type: 'image_url', image_url: { url: `data:image/png;base64,${MINIMAL_PNG_BASE64}` } },
+      ],
+    }],
+  }), false)
+  if (l2Vision.ok) {
+    record(2, 'l2.visionInput', makeProbeResult('pass', 'Accepts 1x1 PNG image_url input', { httpStatus: l2Vision.status }))
   } else {
-    record(2, 'l2.temperature', makeProbeResult('fail', `Rejects temperature: ${l2Temp.errorMessage}`, { httpStatus: l2Temp.status }))
-    record(2, 'l2.topPMutualExclusion', makeProbeResult('skipped', 'Skipped: temperature itself was rejected'))
+    record(2, 'l2.visionInput', makeProbeResult('fail', `Image input unsupported: ${l2Vision.errorMessage}`, { httpStatus: l2Vision.status }))
   }
 
   if (maxTier < 3) return
 
-  // L3.1 Single tool call (generous budget for reasoning models so thinking doesn't starve tool_calls)
+  // L3.1 Single tool call (minimum 128 tokens even on non-reasoning models)
   const pingTool = {
     type: 'function',
     function: {
@@ -705,10 +1010,9 @@ async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, m
 
   if (maxTier < 4) return
 
-  // L4.1 Reasoning parameter dialect + assistant replay check
+  // L4.1 Reasoning parameter dialect + bidirectional reasoning_content check (256-token budget)
   await pace()
   let detectedFormat
-  const l4Budget = 192
   const l4OpenAi = await call({
     model,
     [preferredMaxField]: l4Budget,
@@ -721,7 +1025,12 @@ async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, m
     detectedFormat = 'openai'
     if (sum.reasoning.length > 0 || (sum.usage?.completion_tokens_details?.reasoning_tokens ?? 0) > 0) {
       record(4, 'l4.reasoning', makeProbeResult('pass', 'Supports reasoning_effort and emits thinking tokens', {
-        details: { thinkingFormat: 'openai', supportsReasoningEffort: true, requiresReasoningContentOnAssistantMessages: false },
+        details: {
+          thinkingFormat: 'openai',
+          supportsReasoningEffort: true,
+          requiresReasoningContentOnAssistantMessages: false,
+          rejectsReasoningContent: false,
+        },
       }))
     } else {
       await pace()
@@ -736,18 +1045,28 @@ async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, m
       if (dsSum && dsSum.reasoning.length > 0) {
         detectedFormat = 'deepseek'
         record(4, 'l4.reasoning', makeProbeResult('pass', 'Emits reasoning_content via thinking: { type: "enabled" } (DeepSeek dialect)', {
-          details: { thinkingFormat: 'deepseek', supportsReasoningEffort: true, requiresReasoningContentOnAssistantMessages: false },
+          details: {
+            thinkingFormat: 'deepseek',
+            supportsReasoningEffort: true,
+            requiresReasoningContentOnAssistantMessages: false,
+            rejectsReasoningContent: false,
+          },
         }))
       } else {
-        record(4, 'l4.reasoning', makeProbeResult('warn', 'Accepted reasoning_effort (HTTP 200) but returned no reasoning_content (non-thinking model or silent ignore)', {
-          details: { thinkingFormat: 'openai', supportsReasoningEffort: true, requiresReasoningContentOnAssistantMessages: false },
+        record(4, 'l4.reasoning', makeProbeResult('na', 'Accepted request but emitted no reasoning tokens (non-thinking model)', {
+          details: {
+            thinkingFormat: 'openai',
+            supportsReasoningEffort: true,
+            requiresReasoningContentOnAssistantMessages: false,
+            rejectsReasoningContent: false,
+          },
         }))
       }
     }
 
     if (toolsWork) {
       await pace()
-      const replayCheck = await call({
+      const replayWithoutReason = await call({
         model,
         [preferredMaxField]: toolBudget(),
         stream: false,
@@ -759,15 +1078,38 @@ async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, m
           { role: 'tool', tool_call_id: firstCallId, content: 'ok' },
         ],
       }, false)
-      if (!replayCheck.ok && /reasoning_content/i.test(replayCheck.errorMessage ?? '')) {
+      if (!replayWithoutReason.ok && /reasoning_content/i.test(replayWithoutReason.errorMessage ?? '')) {
         profile.probes['l4.reasoning'].details.requiresReasoningContentOnAssistantMessages = true
         profile.probes['l4.reasoning'].summary += ' (requires reasoning_content on assistant replay)'
+      } else {
+        // Reverse check: test whether sending `reasoning_content` on assistant replay gets rejected
+        await pace()
+        const replayWithReason = await call({
+          model,
+          [preferredMaxField]: toolBudget(),
+          stream: false,
+          tools: [pingTool],
+          messages: [
+            { role: 'user', content: 'Call echo_probe.' },
+            {
+              role: 'assistant',
+              content: null,
+              reasoning_content: 'thinking',
+              tool_calls: [{ id: firstCallId, type: 'function', function: { name: 'echo_probe', arguments: '{"text":"ok"}' } }],
+            },
+            { role: 'tool', tool_call_id: firstCallId, content: 'ok' },
+          ],
+        }, false)
+        if (!replayWithReason.ok && /reasoning_content/i.test(replayWithReason.errorMessage ?? '')) {
+          profile.probes['l4.reasoning'].details.rejectsReasoningContent = true
+          profile.probes['l4.reasoning'].summary += ' (rejects reasoning_content on input)'
+        }
       }
     }
   } else {
-    record(4, 'l4.reasoning', makeProbeResult('fail', `Rejects reasoning_effort: ${l4OpenAi.errorMessage}`, {
+    record(4, 'l4.reasoning', makeProbeResult('fail', `Does not support reasoning_effort: ${l4OpenAi.errorMessage}`, {
       httpStatus: l4OpenAi.status,
-      details: { supportsReasoningEffort: false, requiresReasoningContentOnAssistantMessages: false },
+      details: { supportsReasoningEffort: false, requiresReasoningContentOnAssistantMessages: false, rejectsReasoningContent: false },
     }))
   }
 
@@ -785,17 +1127,21 @@ async function runOpenAiCompletionsProbes({ opts, profile, record, pace, call, m
   if (l4Cache.ok) {
     record(4, 'l4.promptCaching', makeProbeResult('pass', 'Accepts cache_control: { type: "ephemeral" }', { httpStatus: l4Cache.status }))
   } else {
-    record(4, 'l4.promptCaching', makeProbeResult('fail', `Rejects cache_control: ${l4Cache.errorMessage}`, { httpStatus: l4Cache.status }))
+    record(4, 'l4.promptCaching', makeProbeResult('fail', `Does not support cache_control: ${l4Cache.errorMessage}`, { httpStatus: l4Cache.status }))
   }
 }
 
-async function runOpenAiResponsesProbes({ opts, profile, record, pace, call, maxTier }) {
+async function runOpenAiResponsesProbes({ opts, profile, record, pace, call, maxTier, initialProbe }) {
   const model = opts.modelId
   const budget = isLikelyReasoningModel(model) ? 128 : 24
-  const l1Base = await call({ model, input: 'Reply OK', max_output_tokens: budget, stream: false }, false)
+  const l1Base = initialProbe
   if (!l1Base.ok) {
-    record(1, 'l1.nonStream', makeProbeResult('fail', l1Base.errorMessage, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
-    if (l1Base.status === 401 || l1Base.status === 403 || l1Base.status === 0) return
+    const hints = []
+    if (profile.suggestions?.recommendedApi) hints.push(`建议切换协议: ${profile.suggestions.recommendedApi}`)
+    if (profile.suggestions?.similarModels?.length) hints.push(`相似模型建议: ${profile.suggestions.similarModels.join(', ')}`)
+    const summary = hints.length ? `${l1Base.errorMessage} (${hints.join('; ')})` : l1Base.errorMessage
+    record(1, 'l1.nonStream', makeProbeResult('fail', summary, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
+    if (l1Base.status === 401 || l1Base.status === 403 || l1Base.status === 0 || l1Base.status === 404) return
   } else {
     profile.latencyMs = l1Base.latencyMs
     record(1, 'l1.nonStream', makeProbeResult('pass', 'Responses API non-stream OK', { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
@@ -819,14 +1165,50 @@ async function runOpenAiResponsesProbes({ opts, profile, record, pace, call, max
   const l2MaxOut = await call({ model, input: 'Hi', max_output_tokens: budget, stream: false }, false)
   record(2, 'l2.maxTokensField', makeProbeResult(l2MaxOut.ok ? 'pass' : 'fail', l2MaxOut.ok ? 'Accepts max_output_tokens' : l2MaxOut.errorMessage, { httpStatus: l2MaxOut.status }))
 
+  await probeDeveloperRoleControl({
+    call,
+    pace,
+    record,
+    makeDevPayload: () => ({
+      model,
+      input: [{ role: 'developer', content: 'Reply only with the word PINEAPPLE.' }, { role: 'user', content: 'Respond.' }],
+      max_output_tokens: budget,
+      stream: false,
+    }),
+    makeSysPayload: () => ({
+      model,
+      input: [{ role: 'system', content: 'Reply only with the word PINEAPPLE.' }, { role: 'user', content: 'Respond.' }],
+      max_output_tokens: budget,
+      stream: false,
+    }),
+    extractChoiceText: (res) => ({
+      reply: String(res.json?.output_text ?? ''),
+      reasoning: '',
+      truncated: false,
+    }),
+  })
+
+  await probeSamplingParameters({
+    call,
+    pace,
+    record,
+    makePayload: (extra) => ({ model, input: 'Hi', max_output_tokens: budget, stream: false, ...extra }),
+  })
+
   await pace()
-  const l2Dev = await call({
+  const l2Vision = await call({
     model,
-    input: [{ role: 'developer', content: 'Reply PINEAPPLE.' }, { role: 'user', content: 'Respond.' }],
+    input: [{
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'Reply OK' },
+        { type: 'input_image', image_url: `data:image/png;base64,${MINIMAL_PNG_BASE64}` },
+      ],
+    }],
     max_output_tokens: budget,
     stream: false,
   }, false)
-  record(2, 'l2.developerRole', makeProbeResult(l2Dev.ok ? 'pass' : 'fail', l2Dev.ok ? 'Accepts developer role' : l2Dev.errorMessage, { httpStatus: l2Dev.status }))
+  record(2, 'l2.visionInput', makeProbeResult(l2Vision.ok ? 'pass' : 'fail', l2Vision.ok ? 'Accepts input_image PNG' : `Image input unsupported: ${l2Vision.errorMessage}`, { httpStatus: l2Vision.status }))
 
   if (maxTier < 3) return
   await pace()
@@ -847,17 +1229,21 @@ async function runOpenAiResponsesProbes({ opts, profile, record, pace, call, max
 
   if (maxTier < 4) return
   await pace()
-  const l4Reason = await call({ model, input: '17*19?', reasoning: { effort: 'low' }, max_output_tokens: 192, stream: false }, false)
+  const l4Reason = await call({ model, input: '17*19?', reasoning: { effort: 'low' }, max_output_tokens: 256, stream: false }, false)
   record(4, 'l4.reasoning', makeProbeResult(l4Reason.ok ? 'pass' : 'fail', l4Reason.ok ? 'Accepts reasoning: { effort }' : l4Reason.errorMessage, { httpStatus: l4Reason.status }))
 }
 
-async function runAnthropicProbes({ opts, profile, record, pace, call, maxTier }) {
+async function runAnthropicProbes({ opts, profile, record, pace, call, maxTier, initialProbe }) {
   const model = opts.modelId
   const budget = isLikelyReasoningModel(model) ? 128 : 24
-  const l1Base = await call({ model, max_tokens: budget, messages: [{ role: 'user', content: 'Reply OK' }], stream: false }, false)
+  const l1Base = initialProbe
   if (!l1Base.ok) {
-    record(1, 'l1.nonStream', makeProbeResult('fail', l1Base.errorMessage, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
-    if (l1Base.status === 401 || l1Base.status === 403 || l1Base.status === 0) return
+    const hints = []
+    if (profile.suggestions?.recommendedApi) hints.push(`建议切换协议: ${profile.suggestions.recommendedApi}`)
+    if (profile.suggestions?.similarModels?.length) hints.push(`相似模型建议: ${profile.suggestions.similarModels.join(', ')}`)
+    const summary = hints.length ? `${l1Base.errorMessage} (${hints.join('; ')})` : l1Base.errorMessage
+    record(1, 'l1.nonStream', makeProbeResult('fail', summary, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
+    if (l1Base.status === 401 || l1Base.status === 403 || l1Base.status === 0 || l1Base.status === 404) return
   } else {
     profile.latencyMs = l1Base.latencyMs
     record(1, 'l1.nonStream', makeProbeResult('pass', 'Anthropic Messages non-stream OK', { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
@@ -876,14 +1262,27 @@ async function runAnthropicProbes({ opts, profile, record, pace, call, maxTier }
   record(1, 'l1.streamUsage', makeProbeResult(hasUsage ? 'pass' : 'warn', hasUsage ? 'Emits usage in stream' : 'No usage event in stream'))
 
   if (maxTier < 2) return
+  await probeSamplingParameters({
+    call,
+    pace,
+    record,
+    makePayload: (extra) => ({ model, max_tokens: budget, messages: [{ role: 'user', content: 'Hi' }], stream: false, ...extra }),
+  })
+
   await pace()
-  const l2Temp = await call({ model, max_tokens: budget, temperature: 0.5, messages: [{ role: 'user', content: 'Hi' }], stream: false }, false)
-  record(2, 'l2.temperature', makeProbeResult(l2Temp.ok ? 'pass' : 'fail', l2Temp.ok ? 'Accepts temperature' : l2Temp.errorMessage, { httpStatus: l2Temp.status }))
-  if (l2Temp.ok) {
-    await pace()
-    const l2Both = await call({ model, max_tokens: budget, temperature: 0.5, top_p: 0.9, messages: [{ role: 'user', content: 'Hi' }], stream: false }, false)
-    record(2, 'l2.topPMutualExclusion', makeProbeResult(l2Both.ok ? 'pass' : 'fail', l2Both.ok ? 'Accepts temperature + top_p' : l2Both.errorMessage, { httpStatus: l2Both.status }))
-  }
+  const l2Vision = await call({
+    model,
+    max_tokens: budget,
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: MINIMAL_PNG_BASE64 } },
+        { type: 'text', text: 'Reply OK' },
+      ],
+    }],
+    stream: false,
+  }, false)
+  record(2, 'l2.visionInput', makeProbeResult(l2Vision.ok ? 'pass' : 'fail', l2Vision.ok ? 'Accepts Anthropic base64 PNG image' : `Image input unsupported: ${l2Vision.errorMessage}`, { httpStatus: l2Vision.status }))
 
   if (maxTier < 3) return
   await pace()
@@ -900,7 +1299,7 @@ async function runAnthropicProbes({ opts, profile, record, pace, call, maxTier }
   await pace()
   const l4Cache = await call({
     model,
-    max_tokens: budget,
+    max_tokens: 256,
     system: [{ type: 'text', text: 'Be concise.', cache_control: { type: 'ephemeral' } }],
     messages: [{ role: 'user', content: 'Hi' }],
     stream: false,
@@ -908,10 +1307,9 @@ async function runAnthropicProbes({ opts, profile, record, pace, call, maxTier }
   record(4, 'l4.promptCaching', makeProbeResult(l4Cache.ok ? 'pass' : 'fail', l4Cache.ok ? 'Accepts Anthropic cache_control' : l4Cache.errorMessage, { httpStatus: l4Cache.status }))
 }
 
-async function runGeminiProbes({ opts, profile, record, pace, call, maxTier }) {
-  const model = opts.modelId
-  const budget = isLikelyReasoningModel(model) ? 128 : 24
-  const l1Base = await call({ contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }], generationConfig: { maxOutputTokens: budget } }, false)
+async function runGeminiProbes({ opts, profile, record, pace, call, maxTier, initialProbe }) {
+  const budget = isLikelyReasoningModel(opts.modelId) ? 128 : 24
+  const l1Base = initialProbe
   if (!l1Base.ok) {
     record(1, 'l1.nonStream', makeProbeResult('fail', l1Base.errorMessage, { httpStatus: l1Base.status, latencyMs: l1Base.latencyMs }))
     return
@@ -922,6 +1320,21 @@ async function runGeminiProbes({ opts, profile, record, pace, call, maxTier }) {
   await pace()
   const l1Stream = await call({ contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }], generationConfig: { maxOutputTokens: budget } }, true)
   record(1, 'l1.stream', makeProbeResult(l1Stream.ok ? 'pass' : 'fail', l1Stream.ok ? 'Gemini streamGenerateContent OK' : l1Stream.errorMessage, { httpStatus: l1Stream.status }))
+
+  if (maxTier >= 2) {
+    await pace()
+    const l2Vision = await call({
+      contents: [{
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType: 'image/png', data: MINIMAL_PNG_BASE64 } },
+          { text: 'Reply OK' },
+        ],
+      }],
+      generationConfig: { maxOutputTokens: budget },
+    }, false)
+    record(2, 'l2.visionInput', makeProbeResult(l2Vision.ok ? 'pass' : 'fail', l2Vision.ok ? 'Accepts Gemini inlineData PNG' : `Image input unsupported: ${l2Vision.errorMessage}`, { httpStatus: l2Vision.status }))
+  }
 
   if (maxTier < 3) return
   await pace()

@@ -17,9 +17,8 @@ export const DEFAULT_SETTINGS = {
   cooldownMinutes: 15,
   profileTtlHours: 24,
   probeMinDelayMs: 200,
-  proxyEnabled: false,
-  proxyHost: '127.0.0.1',
-  proxyPort: 18432,
+  implicitTruncateHits: 3,
+  minSafeMaxTokens: 2048,
 }
 
 function atomicWriteJson(filePath, data) {
@@ -61,11 +60,17 @@ export class AdapterStore {
     this.events = readJsonSafe(this.eventsPath, [])
     this.rawCustomRules = readJsonSafe(this.rulesPath, [])
     this.compiledCustomRules = compileCustomRules(this.rawCustomRules)
-    this.settings = {
+    const persisted = readJsonSafe(this.settingsPath, {})
+    const merged = {
       ...DEFAULT_SETTINGS,
       ...initialSettings,
-      ...readJsonSafe(this.settingsPath, {}),
+      ...persisted,
     }
+    // Strip legacy proxy settings keys if present in older settings.json
+    delete merged.proxyEnabled
+    delete merged.proxyHost
+    delete merged.proxyPort
+    this.settings = merged
     this._writeQueue = Promise.resolve()
   }
 
@@ -119,7 +124,11 @@ export class AdapterStore {
   }
 
   updateSettings(patch) {
-    this.settings = { ...this.settings, ...patch }
+    const cleanPatch = { ...patch }
+    delete cleanPatch.proxyEnabled
+    delete cleanPatch.proxyHost
+    delete cleanPatch.proxyPort
+    this.settings = { ...this.settings, ...cleanPatch }
     atomicWriteJson(this.settingsPath, this.settings)
     return this.settings
   }
@@ -135,7 +144,7 @@ export class AdapterStore {
 
   exportDiagnosticReport() {
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       exportedAt: new Date().toISOString(),
       settings: {
         autoHeal: this.settings.autoHeal,
@@ -143,6 +152,8 @@ export class AdapterStore {
         persistDowngradeAfterHits: this.settings.persistDowngradeAfterHits,
         cooldownMinutes: this.settings.cooldownMinutes,
         profileTtlHours: this.settings.profileTtlHours,
+        implicitTruncateHits: this.settings.implicitTruncateHits,
+        minSafeMaxTokens: this.settings.minSafeMaxTokens,
       },
       profiles: this.listProfiles().map(p => ({
         fingerprint: p.fingerprint,
@@ -156,6 +167,7 @@ export class AdapterStore {
         driftCount: p.driftCount ?? 0,
         compat: p.compat,
         overrides: p.overrides,
+        suggestions: p.suggestions,
         ruleHits: p.ruleHits,
         probes: Object.fromEntries(
           Object.entries(p.probes ?? {}).map(([k, v]) => [k, {

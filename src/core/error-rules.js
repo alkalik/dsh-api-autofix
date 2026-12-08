@@ -1,37 +1,85 @@
 /**
  * Error-driven fallback rule engine with:
- *  - Strict 413 / body-size non-attribution boundary
- *  - Temporary cooldown overrides (prevents single-channel jitter from causing
- *    permanent capability lock-out) vs persistent downgrade after repeated hits
+ *  - Strict 413 / body-size non-attribution boundary (never misattributes to max_tokens)
+ *  - Passive contextWindow learning from overflow errors (noRetry to avoid compaction loops)
+ *  - Vision / image_url unsupported rules & bidirectional reasoning_content rules
+ *  - Enum role errors (detecting missing developer role without literal "developer" text)
+ *  - Temporary cooldown overrides vs persistent downgrade after repeated hits
  */
 
-/**
- * @typedef {Object} ErrorRule
- * @property {string} id
- * @property {string} label
- * @property {string[]} [protocols]
- * @property {RegExp[]} patterns
- * @property {number[]} [statuses]
- * @property {(match: RegExpMatchArray, ctx: { api: string; message: string; status?: number }) => {
- *   compat?: Record<string, unknown>;
- *   overrides?: Record<string, unknown>;
- *   description: string;
- * } | null} resolve
- */
-
-const BODY_OR_CONTEXT_SIZE_PATTERNS = [
+/** Pure HTTP request-body / Nginx size errors — never adjust max_tokens or contextWindow. */
+const BODY_SIZE_ONLY_PATTERNS = [
   /payload too large/i,
   /request body too large/i,
   /entity too large/i,
   /client_max_body_size/i,
   /failed to buffer the request body/i,
+  /body limit exceeded/i,
   /length limit exceeded/i,
-  /context_length_exceeded/i,
-  /maximum context length/i,
 ]
 
-/** @type {ErrorRule[]} */
+/** Context-window overflow phrases — blocked from matching max_tokens ceilings, handled by context-window-exceeded rule. */
+const CONTEXT_OVERFLOW_PATTERNS = [
+  /context_length_exceeded/i,
+  /maximum context length/i,
+  /context window(?:\s*(?:is|limit|exceeded))?/i,
+  /prompt is too long/i,
+  /max_seq_len/i,
+  /exceeds the maximum number of tokens allowed/i,
+]
+
+/**
+ * Classify 413 or request-body-size errors for clear diagnostics without mutating parameters.
+ * @param {{ status?: number; message?: string }} ctx
+ * @returns {{ kind: 'payload-too-large'; description: string } | null}
+ */
+export function classifyNonParamError(ctx) {
+  const status = ctx?.status
+  const msg = String(ctx?.message ?? '')
+  if (status === 413 || BODY_SIZE_ONLY_PATTERNS.some(p => p.test(msg))) {
+    return {
+      kind: 'payload-too-large',
+      description: '请求体/图片/上下文体积超限（413 Payload Too Large），请精简对话、移除大图或检查网关体积上限（已保护 maxTokens 不误下调）',
+    }
+  }
+  return null
+}
+
+/** @type {Array<{
+ *   id: string;
+ *   label: string;
+ *   protocols?: string[];
+ *   patterns: RegExp[];
+ *   statuses?: number[];
+ *   allowContextOverflow?: boolean;
+ *   resolve: (match: RegExpMatchArray, ctx: { api: string; message: string; status?: number }) => any;
+ * }>} */
 export const BUILTIN_ERROR_RULES = [
+  {
+    id: 'context-window-exceeded',
+    label: 'Passive contextWindow learning from overflow error',
+    allowContextOverflow: true,
+    patterns: [
+      /maximum context length(?:\s+of\s+this\s+model)?\s*(?:is|:)?\s*(\d+)\s*tokens?/i,
+      /exceeds?\s+(?:the\s+)?maximum\s+context\s+length\s*(?:of|:)?\s*(\d+)/i,
+      /context[_\s-]?length\s*(?:is|of|limit)?\s*[:=]?\s*(\d+)\s*tokens?/i,
+      /max_seq_len\s*(?:\(|is|=|:)?\s*(\d+)/i,
+      /prompt is too long:\s*\d+\s*(?:tokens?)?\s*>\s*(\d+)/i,
+      /input token count\s*\(\d+\)\s*exceeds?\s*(?:the\s+)?maximum number of tokens allowed\s*\((\d+)\)/i,
+      /context[_\s-]?window(?:\s*(?:is|of|limit|:))?\s*(\d+)/i,
+    ],
+    resolve(match, ctx) {
+      if (ctx.status === 413 || BODY_SIZE_ONLY_PATTERNS.some(p => p.test(ctx.message))) return null
+      const parsed = Number(match[1])
+      if (!Number.isInteger(parsed) || parsed < 4096 || parsed > 10_000_000) return null
+      return {
+        overrides: { contextWindow: parsed },
+        noRetry: true,
+        forcePersist: true,
+        description: `Learned true contextWindow=${parsed} from overflow error (compaction/new session required before continuing)`,
+      }
+    },
+  },
   {
     id: 'max-tokens-ceiling',
     label: 'Max tokens ceiling exceeded',
@@ -43,13 +91,31 @@ export const BUILTIN_ERROR_RULES = [
     ],
     resolve(match, ctx) {
       if (ctx.status === 413) return null
-      if (BODY_OR_CONTEXT_SIZE_PATTERNS.some(p => p.test(ctx.message))) return null
+      if (BODY_SIZE_ONLY_PATTERNS.some(p => p.test(ctx.message))) return null
+      if (CONTEXT_OVERFLOW_PATTERNS.some(p => p.test(ctx.message))) return null
       const parsed = Number(match[1])
       if (!Number.isFinite(parsed) || parsed < 1) return null
-      const safeMax = Math.max(256, Math.min(parsed, 131072))
+      const safeMax = Math.max(2048, Math.min(parsed, 131072))
       return {
         overrides: { clampMaxTokens: safeMax },
         description: `Clamped maxTokens to gateway ceiling ${safeMax}`,
+      }
+    },
+  },
+  {
+    id: 'reject-image-input',
+    label: 'Unsupported vision / image_url input',
+    patterns: [
+      /image_url[^.\n]*(?:not supported|unsupported|invalid|unknown|disallowed)/i,
+      /(?:multimodal|vision|image input|input_image)[^.\n]*(?:not supported|unsupported|invalid|disallowed)/i,
+      /(?:does not|doesn't|not)\s+support\s+(?:image|images|vision|multimodal)/i,
+      /(?:unrecognized|unsupported|unknown)[^.\n]*(?:image_url|input_image)/i,
+      /cannot\s+(?:process|read|accept)\s+images?/i,
+    ],
+    resolve() {
+      return {
+        overrides: { supportsImageInput: false },
+        description: 'Disabled image input modality (supportsImageInput: false)',
       }
     },
   },
@@ -146,12 +212,17 @@ export const BUILTIN_ERROR_RULES = [
     label: 'Unsupported developer message role',
     protocols: ['openai-completions', 'openai-responses'],
     patterns: [
-      /role[^.\n]*(?:developer|must be one of|expected.*system)/i,
       /invalid[^.\n]*role[^.\n]*developer/i,
       /developer role[^.\n]*(?:not supported|unsupported|invalid|disallowed)/i,
       /messages\[0\]\.role[^.\n]*developer/i,
+      /role[^.\n]*(?:developer|expected[^.\n]*system)/i,
+      /role[^.\n]*(?:must be one of|input should be|allowed values|valid values|invalid enum)([^\n]+)/i,
     ],
-    resolve() {
+    resolve(match, ctx) {
+      // Enum error without literal "developer" must mention 'system' in allowed roles and NOT list 'developer'
+      if (match[1] !== undefined && !/developer/i.test(ctx.message)) {
+        if (!/\bsystem\b/i.test(match[1])) return null
+      }
       return {
         compat: { supportsDeveloperRole: false },
         overrides: { replaceDeveloperRole: true },
@@ -182,13 +253,29 @@ export const BUILTIN_ERROR_RULES = [
     protocols: ['openai-completions'],
     patterns: [
       /missing\s+`?reasoning_content`?\s+field/i,
-      /reasoning_content[^.\n]*(?:required|missing|must be present)/i,
+      /reasoning_content[^.\n]*(?:required|missing|must be present|cannot be empty)/i,
     ],
     resolve() {
       return {
         compat: { requiresReasoningContentOnAssistantMessages: true },
-        overrides: { injectEmptyReasoningContent: true },
+        overrides: { injectEmptyReasoningContent: true, stripReasoningContent: false },
         description: 'Enabled requiresReasoningContentOnAssistantMessages: true for tool-call replay',
+      }
+    },
+  },
+  {
+    id: 'reject-reasoning-content-on-input',
+    label: 'Unsupported reasoning_content on assistant input messages',
+    protocols: ['openai-completions'],
+    patterns: [
+      /(?:unrecognized|unsupported|unknown|extra|unexpected|disallowed|not permitted)[^.\n]*reasoning_content/i,
+      /reasoning_content[^.\n]*(?:not supported|unexpected|unknown|not allowed|disallowed|forbidden)/i,
+    ],
+    resolve() {
+      return {
+        compat: { requiresReasoningContentOnAssistantMessages: false },
+        overrides: { stripReasoningContent: true, injectEmptyReasoningContent: false },
+        description: 'Stripped unsupported reasoning_content from assistant history messages',
       }
     },
   },
@@ -268,17 +355,25 @@ export const BUILTIN_ERROR_RULES = [
     id: 'reject-temperature-or-top-p',
     label: 'Unsupported temperature or temperature/top_p mutual exclusion',
     patterns: [
-      /temperature[^.\n]*(?:not supported|unsupported|cannot be modified|only 1|must be 1|disallowed)/i,
+      /temperature[^.\n]*(?:not supported|unsupported|cannot be modified|only 1|must be 1|disallowed|invalid value)/i,
       /both temperature and top_p/i,
       /cannot specify both.*temperature.*top_p/i,
       /(?:unrecognized|unsupported|extra)[^]*\btemperature\b/i,
+      /(?:unrecognized|unsupported|extra)[^]*\btop_p\b/i,
     ],
     resolve(_match, ctx) {
-      const isBoth = /top_p/i.test(ctx.message)
-      if (isBoth) {
+      const hasTemp = /temperature/i.test(ctx.message)
+      const hasTopP = /top_p/i.test(ctx.message)
+      if (hasTemp && hasTopP) {
         return {
           overrides: { dropTopP: true, stripParams: ['top_p'] },
           description: 'Dropped top_p to resolve temperature/top_p mutual exclusion',
+        }
+      }
+      if (hasTopP && !hasTemp) {
+        return {
+          overrides: { dropTopP: true, stripParams: ['top_p'] },
+          description: 'Stripped unsupported top_p parameter',
         }
       }
       return {
@@ -384,7 +479,8 @@ export function compileCustomRules(rawRules) {
 
 /**
  * Match a provider error against built-in + custom rules.
- * Never triggers on 401/403/413/429 or body-size / context-overflow errors.
+ * Never triggers on 401/403/413/429 or pure body-size errors; context-window overflows
+ * only match rules with `allowContextOverflow: true`.
  */
 export function matchErrorRule(ctx, customRules = []) {
   const message = String(ctx?.message ?? '')
@@ -392,10 +488,12 @@ export function matchErrorRule(ctx, customRules = []) {
   const api = String(ctx?.api ?? 'openai-completions')
   const status = ctx?.status
   if (status === 401 || status === 403 || status === 413 || status === 429) return null
-  if (BODY_OR_CONTEXT_SIZE_PATTERNS.some(p => p.test(message))) return null
+  if (BODY_SIZE_ONLY_PATTERNS.some(p => p.test(message))) return null
+  const isContextOverflowMsg = CONTEXT_OVERFLOW_PATTERNS.some(p => p.test(message))
 
   const rules = [...customRules, ...BUILTIN_ERROR_RULES]
   for (const rule of rules) {
+    if (isContextOverflowMsg && !rule.allowContextOverflow) continue
     if (rule.protocols && !rule.protocols.includes(api)) continue
     if (rule.statuses && status !== undefined && !rule.statuses.includes(status)) continue
     for (const pattern of rule.patterns) {
@@ -426,6 +524,13 @@ function mergeOverrides(target, source) {
       const next = prev === undefined ? v : Math.min(prev, v)
       if (prev !== next) {
         target.clampMaxTokens = next
+        changed = true
+      }
+    } else if (k === 'contextWindow' && typeof v === 'number') {
+      const prev = target.contextWindow
+      const next = prev === undefined ? v : Math.min(prev, v)
+      if (prev !== next) {
+        target.contextWindow = next
         changed = true
       }
     } else if (target[k] !== v) {
@@ -477,7 +582,7 @@ export function resolveEffectiveProfile(profile, now = Date.now()) {
  * Supports temporary cooldown downgrades (`persistThreshold > 1`) so a single
  * transient upstream channel jitter does not permanently disable a feature.
  * @param {any} profile
- * @param {{ ruleId: string; compat?: Record<string, unknown>; overrides?: Record<string, unknown>; description: string }} match
+ * @param {{ ruleId: string; compat?: Record<string, unknown>; overrides?: Record<string, unknown>; description: string; forcePersist?: boolean }} match
  * @param {{ errorSnippet?: string; persistThreshold?: number; cooldownMs?: number; hitWindowMs?: number; forcePersist?: boolean }} [meta]
  * @returns {{ changed: boolean; persisted: boolean; temporary: boolean; hitCount: number }}
  */
@@ -502,7 +607,7 @@ export function applyRemediationToProfile(profile, match, meta = {}) {
     cooldownUntil: now + cooldownMs,
   }
 
-  const shouldPersist = meta.forcePersist === true || hitCount >= persistThreshold
+  const shouldPersist = meta.forcePersist === true || match.forcePersist === true || hitCount >= persistThreshold
   let changed = false
   let persisted = false
 

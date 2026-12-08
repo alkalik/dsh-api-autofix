@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Model Adapter",
-    "description": "Adaptive L1-L4 LLM capability prober, runtime 400/422 self-healing middleware, and local compatibility proxy for third-party API gateways.",
+    "title": "API Autofix (dsh-api-autofix)",
+    "description": "DeepSeek Harness (DSH) relay API compatibility prober & runtime auto-healer: L1-L4 capability probing, pre-flight URL/protocol checks, and live llm-pi-ai sync.",
     "detail": "README.en.md"
   }
 }

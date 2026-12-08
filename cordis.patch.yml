@@ -1,6 +1,6 @@
 - insert:
     - id: model-adapter
-      name: 'dsh-model-adapter'
+      name: 'dsh-api-autofix'
       config:
         enabled: true
         autoHeal: true
@@ -10,6 +10,5 @@
         cooldownMinutes: 15
         profileTtlHours: 24
         probeMinDelayMs: 200
-        proxyEnabled: false
-        proxyHost: '127.0.0.1'
-        proxyPort: 18432
+        implicitTruncateHits: 3
+        minSafeMaxTokens: 2048
