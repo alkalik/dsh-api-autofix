@@ -1,6 +1,6 @@
 {
   "name": "dsh-api-autofix",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "告别模型调用报错！自动适配第三方中转 API 参数，遇到常见报错无感自动修复，装上就能安心用。",
   "homepage": "https://github.com/alkalik/dsh-api-autofix",
