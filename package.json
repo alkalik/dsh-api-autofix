@@ -2,7 +2,7 @@
   "name": "dsh-api-autofix",
   "version": "0.2.0",
   "type": "module",
-  "description": "DeepSeek Harness (DSH) 中转 API 兼容体检与报错自动修复插件：L1–L4 能力探测、接入前置纠错、运行时 400/422 无感降级与全链路热同步。",
+  "description": "告别模型调用报错！自动适配第三方中转 API 参数，遇到常见报错无感自动修复，装上就能安心用。",
   "homepage": "https://github.com/alkalik/dsh-api-autofix",
   "repository": {
     "type": "git",

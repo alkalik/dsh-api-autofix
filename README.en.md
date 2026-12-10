@@ -2,11 +2,18 @@
 
 [中文文档](./README.md)
 
-**Relay API Compatibility Prober & Runtime Self-Healer for DeepSeek Harness (DSH)**
+**Say goodbye to model API errors! Automatically adapts third-party relay parameters and silently self-heals common errors out of the box.**
 
-Eliminate `400` parameter errors, broken tool calls, and silent gateway failures across OneAPI, NewAPI, LiteLLM, and custom relays — via **pure DSH native integration** (zero external proxy).
+No manual parameter tuning or technical setup required — checks your relay endpoint before you chat, and automatically fixes & retries mid-conversation `400`/`404`/`422` errors without losing progress.
 
-## Highlights
+## What It Solves Out of the Box
+
+* ✅ **Automatic Error Self-Healing**: Detects and fixes common parameter mismatches (`400`/`422`) and URL/protocol mistakes (`404`) and silently retries your turn.
+* ✅ **Zero-Effort Parameter Adaptation**: Automatically aligns `maxTokens`, `contextWindow`, tool calling, and reasoning settings to what your relay actually supports.
+* ✅ **One-Click Health Check**: Probes relay compatibility across OneAPI, NewAPI, LiteLLM, and custom endpoints before running full Agent tasks.
+* ✅ **Zero Config & One-Click Rollback**: Works natively inside DSH (no external proxy or port needed), with instant one-click snapshot rollback in Settings.
+
+## Technical Highlights
 
 1. **Pre-Flight Endpoint Diagnostics**: Strips pasted `/chat/completions`, `/responses`, `/messages` suffixes; auto-retries `/v1` on `404`; suggests fallback protocols on `404/405`; fetches `/v1/models` with Top-3 fuzzy model matching.
 2. **Tiered L1–L4 Capability Prober**: Low-cost text probes (`max_tokens=16`), generous `128–256` budgets for L3/L4 reasoning & tool probes, non-default sampling exclusion (`0.7`/`0.9`), controlled `developer` vs `system` experiments, `1x1 PNG` vision probes (`l2.visionInput`), and HTTP 200 disguised SSE error detection.
